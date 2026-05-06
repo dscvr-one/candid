@@ -1,7 +1,12 @@
-use candid::types::value::{IDLArgs, IDLField, IDLValue, VariantValue};
-use candid::types::{Label, TypeEnv};
-use candid::{decode_args, decode_one, Decode};
-use candid_parser::{parse_idl_args, types::IDLProg, typing::check_prog};
+use candid::{
+    decode_args, decode_one,
+    types::{
+        value::{IDLArgs, IDLField, IDLValue, VariantValue},
+        Label, TypeEnv,
+    },
+    Decode,
+};
+use candid_parser::{parse_idl_args, syntax::IDLProg, typing::check_prog};
 
 #[test]
 fn test_parser() {
@@ -116,7 +121,9 @@ fn test_variant() {
     ));
     let bytes = hex("4449444c016b02b3d3c9017fe6fdd5017f010000");
     test_decode(&bytes, &value);
-    let encoded = IDLArgs::new(&[value.clone()]).to_bytes().unwrap();
+    let encoded = IDLArgs::new(std::slice::from_ref(&value))
+        .to_bytes()
+        .unwrap();
     test_decode(&encoded, &value);
 }
 
@@ -139,7 +146,7 @@ fn check(v: IDLValue, bytes: &str) {
 }
 
 fn test_encode(v: &IDLValue, expected: &[u8]) {
-    let args = IDLArgs::new(&[v.clone()]);
+    let args = IDLArgs::new(std::slice::from_ref(v));
     let encoded = args.to_bytes().unwrap();
     assert_eq!(
         encoded, expected,

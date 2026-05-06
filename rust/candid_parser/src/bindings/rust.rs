@@ -1,6 +1,7 @@
 use super::analysis::{chase_actor, infer_rec};
 use crate::{
     configs::{ConfigState, ConfigTree, Configs, Context, StateElem},
+    syntax::{self, IDLActorType, IDLMergedProg, IDLType},
     Deserialize,
 };
 use candid::pretty::utils::*;
@@ -10,6 +11,14 @@ use pretty::RcDoc;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod identifier;
+use identifier::{to_identifier_case, IdentifierCase};
+
+const DOC_COMMENT_PREFIX: &str = "/// ";
+
+/// Maps the names generated during nominalization to the original syntactic types.
+type GeneratedTypes<'a> = BTreeMap<String, &'a IDLType>;
 
 #[derive(Default, Deserialize, Clone, Debug)]
 pub struct BindingConfig {
@@ -76,6 +85,8 @@ impl ConfigState for BindingConfig {
 }
 struct State<'a> {
     state: crate::configs::State<'a, BindingConfig>,
+    prog: &'a IDLMergedProg,
+    generated_types: GeneratedTypes<'a>,
     recs: RecPoints<'a>,
     tests: BTreeMap<String, String>,
 }
@@ -114,37 +125,7 @@ fn parse_use_type(input: &str) -> (String, bool) {
         (input.to_string(), true)
     }
 }
-static KEYWORDS: [&str; 51] = [
-    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
-    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
-    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
-    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
-];
-fn ident_(id: &str, case: Option<Case>) -> (RcDoc, bool) {
-    if id.is_empty()
-        || id.starts_with(|c: char| !c.is_ascii_alphabetic() && c != '_')
-        || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '_')
-    {
-        return (RcDoc::text(format!("_{}_", candid::idl_hash(id))), true);
-    }
-    let (is_rename, id) = if let Some(case) = case {
-        let new_id = id.to_case(case);
-        (new_id != id, new_id)
-    } else {
-        (false, id.to_owned())
-    };
-    if ["crate", "self", "super", "Self", "Result", "Principal"].contains(&id.as_str()) {
-        (RcDoc::text(format!("{id}_")), true)
-    } else if KEYWORDS.contains(&id.as_str()) {
-        (RcDoc::text(format!("r#{id}")), is_rename)
-    } else {
-        (RcDoc::text(id), is_rename)
-    }
-}
-fn ident(id: &str, case: Option<Case>) -> RcDoc {
-    ident_(id, case).0
-}
+
 fn pp_vis<'a>(vis: &Option<String>) -> RcDoc<'a> {
     match vis {
         Some(vis) if vis.is_empty() => RcDoc::nil(),
@@ -152,6 +133,69 @@ fn pp_vis<'a>(vis: &Option<String>) -> RcDoc<'a> {
         None => RcDoc::text("pub "),
     }
 }
+
+fn pp_docs<'a>(docs: &'a [String]) -> RcDoc<'a> {
+    lines(
+        docs.iter()
+            .map(|line| RcDoc::text(DOC_COMMENT_PREFIX).append(line)),
+    )
+}
+
+fn find_field<'a>(
+    fields: Option<&'a [syntax::TypeField]>,
+    label: &'a Label,
+) -> (RcDoc<'a>, Option<&'a syntax::IDLType>) {
+    let mut docs = RcDoc::nil();
+    let mut syntax_field_ty = None;
+    if let Some(bs) = fields {
+        if let Some(field) = bs.iter().find(|b| b.label == *label) {
+            docs = pp_docs(&field.docs);
+            syntax_field_ty = Some(&field.typ);
+        }
+    };
+    (docs, syntax_field_ty)
+}
+
+fn record_syntax_fields(syntax: Option<&IDLType>) -> Option<&[syntax::TypeField]> {
+    if let Some(IDLType::RecordT(syntax_fields)) = syntax {
+        Some(syntax_fields.as_slice())
+    } else {
+        None
+    }
+}
+
+fn variant_syntax_fields(syntax: Option<&IDLType>) -> Option<&[syntax::TypeField]> {
+    if let Some(IDLType::VariantT(syntax_fields)) = syntax {
+        Some(syntax_fields.as_slice())
+    } else {
+        None
+    }
+}
+
+fn actor_methods(actor: Option<&IDLActorType>) -> &[syntax::Binding] {
+    let typ = match actor {
+        Some(IDLActorType { typ, .. }) => typ,
+        None => return &[],
+    };
+
+    match typ {
+        IDLType::ServT(methods) => methods,
+        IDLType::ClassT(_, inner) => {
+            if let IDLType::ServT(methods) = inner.as_ref() {
+                methods
+            } else {
+                &[]
+            }
+        }
+        _ => &[],
+    }
+}
+
+type PpActorRet = (
+    Vec<Method>,
+    Option<Vec<(String, String)>>,
+    Option<IDLActorType>,
+);
 
 impl<'a> State<'a> {
     fn generate_test(&mut self, src: &Type, use_type: &str) {
@@ -168,7 +212,7 @@ impl<'a> State<'a> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
-        let src = candid::pretty::candid::pp_init_args(&env, &[src.clone()])
+        let src = candid::pretty::candid::pp_init_args(&env, std::slice::from_ref(src))
             .pretty(80)
             .to_string();
         let match_path = self.state.config_source.get("use_type").unwrap().join(".");
@@ -183,6 +227,7 @@ fn test_{test_name}() {{
         );
         self.tests.insert(use_type.to_string(), body);
     }
+
     fn pp_ty<'b>(&mut self, ty: &'b Type, is_ref: bool) -> RcDoc<'b> {
         use TypeInner::*;
         let elem = StateElem::Type(ty);
@@ -214,54 +259,15 @@ fn test_{test_name}() {{
                 Text => str("String"),
                 Reserved => str("candid::Reserved"),
                 Empty => str("candid::Empty"),
-                Var(ref id) => {
-                    let name = if let Some(name) = &self.state.config.name {
-                        let res = RcDoc::text(name.clone());
-                        self.state.update_stats("name");
-                        res
-                    } else {
-                        ident(id, Some(Case::Pascal))
-                    };
-                    if !is_ref && self.recs.contains(id.as_str()) {
-                        str("Box<").append(name).append(">")
-                    } else {
-                        name
-                    }
-                }
+                Var(ref id) => self.pp_var(id, is_ref),
                 Principal => str("Principal"),
-                Opt(ref t) => str("Option").append(enclose("<", self.pp_ty(t, is_ref), ">")),
+                Opt(ref t) => self.pp_opt(t, is_ref),
                 // It's a bit tricky to use `deserialize_with = "serde_bytes"`. It's not working for `type t = blob`
                 Vec(ref t) if matches!(t.as_ref(), Nat8) => str("serde_bytes::ByteBuf"),
-                Vec(ref t) => str("Vec").append(enclose("<", self.pp_ty(t, is_ref), ">")),
-                Record(ref fs) => self.pp_record_fields(fs, false, is_ref),
-                Variant(ref fs) => {
-                    // only possible for result variant
-                    let (ok, err, is_motoko) = as_result(fs).unwrap();
-                    // This is a hacky way to redirect Result type
-                    let old = self
-                        .state
-                        .push_state(&StateElem::TypeStr("std::result::Result"));
-                    let result = if let Some(t) = &self.state.config.use_type {
-                        let (res, _) = parse_use_type(t);
-                        // not generating test for this use_type. rustc should be able to catch type mismatches.
-                        self.state.update_stats("use_type");
-                        res
-                    } else if is_motoko {
-                        "candid::MotokoResult".to_string()
-                    } else {
-                        "std::result::Result".to_string()
-                    };
-                    self.state
-                        .pop_state(old, StateElem::TypeStr("std::result::Result"));
-                    let old = self.state.push_state(&StateElem::Label("Ok"));
-                    let ok = self.pp_ty(ok, is_ref);
-                    self.state.pop_state(old, StateElem::Label("Ok"));
-                    let old = self.state.push_state(&StateElem::Label("Err"));
-                    let err = self.pp_ty(err, is_ref);
-                    self.state.pop_state(old, StateElem::Label("Err"));
-                    let body = ok.append(", ").append(err);
-                    RcDoc::text(result).append(enclose("<", body, ">"))
-                }
+                Vec(ref t) => self.pp_vec(t, is_ref),
+                // we use `pp_record_fields` when we have a syntax type, so we don't need to pass it here
+                Record(ref fs) => self.pp_record_fields(fs, None, false, is_ref),
+                Variant(ref fs) => self.pp_variant(fs, is_ref),
                 Func(_) => unreachable!(), // not possible after rewriting
                 Service(_) => unreachable!(), // not possible after rewriting
                 Class(_, _) => unreachable!(),
@@ -271,6 +277,7 @@ fn test_{test_name}() {{
         self.state.pop_state(old, elem);
         res
     }
+
     fn pp_label<'b>(&mut self, id: &'b SharedLabel, is_variant: bool, need_vis: bool) -> RcDoc<'b> {
         let vis = if need_vis {
             self.state.update_stats("visibility");
@@ -292,15 +299,10 @@ fn test_{test_name}() {{
                     let res = (RcDoc::text(name.clone()), true);
                     self.state.update_stats("name");
                     res
+                } else if is_variant {
+                    to_identifier_case(id, IdentifierCase::UpperCamel)
                 } else {
-                    let case = if is_variant {
-                        Some(Case::Pascal)
-                    } else if !id.starts_with('_') {
-                        Some(Case::Snake)
-                    } else {
-                        None
-                    };
-                    ident_(id, case)
+                    to_identifier_case(id, IdentifierCase::Snake)
                 };
                 let attr = if is_rename {
                     attr.append("#[serde(rename=\"")
@@ -318,6 +320,30 @@ fn test_{test_name}() {{
             }
         }
     }
+
+    fn pp_var<'b>(&mut self, id: &'b str, is_ref: bool) -> RcDoc<'b> {
+        let name = if let Some(name) = &self.state.config.name {
+            let res = RcDoc::text(name.clone());
+            self.state.update_stats("name");
+            res
+        } else {
+            to_identifier_case(id, IdentifierCase::UpperCamel).0
+        };
+        if !is_ref && self.recs.contains(id) {
+            str("Box<").append(name).append(">")
+        } else {
+            name
+        }
+    }
+
+    fn pp_vec<'b>(&mut self, ty: &'b Type, is_ref: bool) -> RcDoc<'b> {
+        str("Vec").append(enclose("<", self.pp_ty(ty, is_ref), ">"))
+    }
+
+    fn pp_opt<'b>(&mut self, ty: &'b Type, is_ref: bool) -> RcDoc<'b> {
+        str("Option").append(enclose("<", self.pp_ty(ty, is_ref), ">"))
+    }
+
     fn pp_tuple<'b>(&mut self, fs: &'b [Field], need_vis: bool, is_ref: bool) -> RcDoc<'b> {
         let tuple = fs.iter().enumerate().map(|(i, f)| {
             let lab = i.to_string();
@@ -334,6 +360,7 @@ fn test_{test_name}() {{
         });
         enclose("(", RcDoc::concat(tuple), ")")
     }
+
     fn pp_record_field<'b>(&mut self, field: &'b Field, need_vis: bool, is_ref: bool) -> RcDoc<'b> {
         let lab = field.id.to_string();
         let old = self.state.push_state(&StateElem::Label(&lab));
@@ -344,7 +371,14 @@ fn test_{test_name}() {{
         self.state.pop_state(old, StateElem::Label(&lab));
         res
     }
-    fn pp_record_fields<'b>(&mut self, fs: &'b [Field], need_vis: bool, is_ref: bool) -> RcDoc<'b> {
+
+    fn pp_record_fields<'b>(
+        &mut self,
+        fs: &'b [Field],
+        syntax: Option<&'b [syntax::TypeField]>,
+        need_vis: bool,
+        is_ref: bool,
+    ) -> RcDoc<'b> {
         let old = if self.state.path.last() == Some(&"record".to_string()) {
             // don't push record again when coming from pp_ty
             None
@@ -356,7 +390,10 @@ fn test_{test_name}() {{
         } else {
             let fields: Vec<_> = fs
                 .iter()
-                .map(|f| self.pp_record_field(f, need_vis, is_ref))
+                .map(|f| {
+                    let (docs, _) = find_field(syntax, &f.id);
+                    docs.append(self.pp_record_field(f, need_vis, is_ref))
+                })
                 .collect();
             let fields = concat(fields.into_iter(), ",");
             enclose_space("{", fields, "}")
@@ -366,31 +403,67 @@ fn test_{test_name}() {{
         }
         res
     }
-    fn pp_variant_field<'b>(&mut self, field: &'b Field) -> RcDoc<'b> {
+
+    fn pp_variant<'b>(&mut self, fs: &'b [Field], is_ref: bool) -> RcDoc<'b> {
+        // only possible for result variant
+        let (ok, err, is_motoko) = as_result(fs).unwrap();
+        // This is a hacky way to redirect Result type
+        let old = self
+            .state
+            .push_state(&StateElem::TypeStr("std::result::Result"));
+        let result = if let Some(t) = &self.state.config.use_type {
+            let (res, _) = parse_use_type(t);
+            // not generating test for this use_type. rustc should be able to catch type mismatches.
+            self.state.update_stats("use_type");
+            res
+        } else if is_motoko {
+            "candid::MotokoResult".to_string()
+        } else {
+            "std::result::Result".to_string()
+        };
+        self.state
+            .pop_state(old, StateElem::TypeStr("std::result::Result"));
+        let old = self.state.push_state(&StateElem::Label("Ok"));
+        let ok = self.pp_ty(ok, is_ref);
+        self.state.pop_state(old, StateElem::Label("Ok"));
+        let old = self.state.push_state(&StateElem::Label("Err"));
+        let err = self.pp_ty(err, is_ref);
+        self.state.pop_state(old, StateElem::Label("Err"));
+        let body = ok.append(", ").append(err);
+        RcDoc::text(result).append(enclose("<", body, ">"))
+    }
+
+    fn pp_variant_field<'b>(&mut self, field: &'b Field, syntax: Option<&'b IDLType>) -> RcDoc<'b> {
         let lab = field.id.to_string();
         let old = self.state.push_state(&StateElem::Label(&lab));
+        let label = self.pp_label(&field.id, true, false);
         let res = match field.ty.as_ref() {
-            TypeInner::Null => self.pp_label(&field.id, true, false),
-            TypeInner::Record(fs) => self
-                .pp_label(&field.id, true, false)
-                .append(self.pp_record_fields(fs, false, false)),
-            _ => self.pp_label(&field.id, true, false).append(enclose(
-                "(",
-                self.pp_ty(&field.ty, false),
-                ")",
-            )),
+            TypeInner::Null => label,
+            TypeInner::Record(fs) => {
+                let syntax_fields = record_syntax_fields(syntax);
+                label.append(self.pp_record_fields(fs, syntax_fields, false, false))
+            }
+            _ => label.append(enclose("(", self.pp_ty(&field.ty, false), ")")),
         };
         self.state.pop_state(old, StateElem::Label(&lab));
         res
     }
-    fn pp_variant_fields<'b>(&mut self, fs: &'b [Field]) -> RcDoc<'b> {
+
+    fn pp_variant_fields<'b>(
+        &mut self,
+        fs: &'b [Field],
+        syntax: Option<&'b [syntax::TypeField]>,
+    ) -> RcDoc<'b> {
         let old = self.state.push_state(&StateElem::TypeStr("variant"));
-        let fields: Vec<_> = fs.iter().map(|f| self.pp_variant_field(f)).collect();
-        let fields = concat(fields.into_iter(), ",");
-        let res = enclose_space("{", fields, "}");
+        let fields = fs.iter().map(|f| {
+            let (docs, syntax_field) = find_field(syntax, &f.id);
+            docs.append(self.pp_variant_field(f, syntax_field))
+        });
+        let res = enclose_space("{", concat(fields, ","), "}");
         self.state.pop_state(old, StateElem::TypeStr("variant"));
         res
     }
+
     fn pp_defs(&mut self, def_list: &'a [&'a str]) -> RcDoc<'a> {
         let mut res = Vec::with_capacity(def_list.len());
         for id in def_list {
@@ -406,7 +479,14 @@ fn test_{test_name}() {{
                 .name
                 .clone()
                 .map(RcDoc::text)
-                .unwrap_or_else(|| ident(id, Some(Case::Pascal)));
+                .unwrap_or_else(|| to_identifier_case(id, IdentifierCase::UpperCamel).0);
+            let syntax = self.prog.lookup(id);
+            let syntax_ty = syntax
+                .map(|b| &b.typ)
+                .or_else(|| self.generated_types.get(*id).map(|t| &**t));
+            let docs = syntax
+                .map(|b| pp_docs(b.docs.as_ref()))
+                .unwrap_or(RcDoc::nil());
             self.state.update_stats("name");
             self.state.update_stats("visibility");
             self.state.update_stats("attributes");
@@ -418,6 +498,7 @@ fn test_{test_name}() {{
                 .clone()
                 .map(RcDoc::text)
                 .unwrap_or(RcDoc::text("#[derive(CandidType, Deserialize)]"));
+            let docs_with_derive = docs.clone().append(derive).append(RcDoc::line());
             let line = match ty.as_ref() {
                 TypeInner::Record(fs) => {
                     let separator = if is_tuple(fs) {
@@ -425,30 +506,31 @@ fn test_{test_name}() {{
                     } else {
                         RcDoc::nil()
                     };
-                    derive
-                        .append(RcDoc::line())
+                    let syntax_fields = record_syntax_fields(syntax_ty);
+                    docs_with_derive
                         .append(vis)
                         .append("struct ")
                         .append(name)
                         .append(" ")
-                        .append(self.pp_record_fields(fs, true, false))
+                        .append(self.pp_record_fields(fs, syntax_fields, true, false))
                         .append(separator)
                 }
                 TypeInner::Variant(fs) => {
                     if as_result(fs).is_some() {
-                        vis.append(kwd("type"))
+                        docs.append(vis)
+                            .append(kwd("type"))
                             .append(name)
                             .append(" = ")
                             .append(self.pp_ty(ty, false))
                             .append(";")
                     } else {
-                        derive
-                            .append(RcDoc::line())
+                        let syntax_fields = variant_syntax_fields(syntax_ty);
+                        docs_with_derive
                             .append(vis)
                             .append("enum ")
                             .append(name)
                             .append(" ")
-                            .append(self.pp_variant_fields(fs))
+                            .append(self.pp_variant_fields(fs, syntax_fields))
                     }
                 }
                 TypeInner::Func(func) => str("candid::define_function!(")
@@ -465,8 +547,7 @@ fn test_{test_name}() {{
                     .append(");"),
                 _ => {
                     if self.recs.contains(id) {
-                        derive
-                            .append(RcDoc::line())
+                        docs_with_derive
                             .append(vis.clone())
                             .append("struct ")
                             .append(name)
@@ -474,7 +555,8 @@ fn test_{test_name}() {{
                             .append(enclose("(", vis.append(self.pp_ty(ty, false)), ")"))
                             .append(";")
                     } else {
-                        vis.append(kwd("type"))
+                        docs.append(vis)
+                            .append(kwd("type"))
                             .append(name)
                             .append(" = ")
                             .append(self.pp_ty(ty, false))
@@ -488,25 +570,23 @@ fn test_{test_name}() {{
         lines(res.into_iter())
     }
     fn pp_args<'b>(&mut self, args: &'b [Type], prefix: &'b str) -> RcDoc<'b> {
-        let doc: Vec<_> = args
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let lab = format!("{prefix}{i}");
-                let old = self.state.push_state(&StateElem::Label(&lab));
-                let res = self.pp_ty(t, true);
-                self.state.pop_state(old, StateElem::Label(&lab));
-                res
-            })
-            .collect();
-        let doc = concat(doc.into_iter(), ",");
-        enclose("(", doc, ")")
+        let tys = args.iter().enumerate().map(|(i, t)| {
+            let lab = format!("{prefix}{i}");
+            let old = self.state.push_state(&StateElem::Label(&lab));
+            let res = self.pp_ty(t, true);
+            self.state.pop_state(old, StateElem::Label(&lab));
+            res
+        });
+        enclose("(", concat(tys.into_iter(), ","), ")")
+    }
+    fn pp_rets<'b>(&mut self, rets: &'b [Type]) -> RcDoc<'b> {
+        self.pp_args(rets, "ret")
     }
     fn pp_ty_func<'b>(&mut self, f: &'b Function) -> RcDoc<'b> {
         let lab = StateElem::TypeStr("func");
         let old = self.state.push_state(&lab);
         let args = self.pp_args(&f.args, "arg");
-        let rets = self.pp_args(&f.rets, "ret");
+        let rets = self.pp_rets(&f.rets);
         let modes = candid::pretty::candid::pp_modes(&f.modes);
         let res = args
             .append(" ->")
@@ -516,43 +596,46 @@ fn test_{test_name}() {{
         self.state.pop_state(old, lab);
         res
     }
+
     fn pp_ty_service<'b>(&mut self, serv: &'b [(String, Type)]) -> RcDoc<'b> {
         let lab = StateElem::TypeStr("service");
         let old = self.state.push_state(&lab);
-        let mut list = Vec::new();
-        for (id, func) in serv.iter() {
+        let methods = serv.iter().map(|(id, func)| {
             let func_doc = match func.as_ref() {
                 TypeInner::Func(ref f) => enclose("candid::func!(", self.pp_ty_func(f), ")"),
                 TypeInner::Var(_) => self.pp_ty(func, true).append("::ty()"),
                 _ => unreachable!(),
             };
-            list.push(
-                RcDoc::text("\"")
-                    .append(id)
-                    .append(kwd("\" :"))
-                    .append(func_doc),
-            );
-        }
-        let doc = concat(list.into_iter(), ";");
-        let res = enclose_space("{", doc, "}");
+            RcDoc::text("\"")
+                .append(id)
+                .append(kwd("\" :"))
+                .append(func_doc)
+        });
+        let res = enclose_space("{", concat(methods, ";"), "}");
         self.state.pop_state(old, lab);
         res
     }
-    fn pp_function(&mut self, id: &str, func: &Function) -> Method {
+
+    fn pp_function(
+        &mut self,
+        id: &str,
+        func: &Function,
+        syntax: Option<&syntax::Binding>,
+    ) -> Method {
         use candid::types::internal::FuncMode;
         let old = self.state.push_state(&StateElem::Label(id));
-        let name = self
-            .state
-            .config
-            .name
-            .clone()
-            .unwrap_or_else(|| ident(id, Some(Case::Snake)).pretty(LINE_WIDTH).to_string());
+        let name = self.state.config.name.clone().unwrap_or_else(|| {
+            to_identifier_case(id, IdentifierCase::Snake)
+                .0
+                .pretty(LINE_WIDTH)
+                .to_string()
+        });
         self.state.update_stats("name");
         let args: Vec<_> = func
             .args
             .iter()
             .enumerate()
-            .map(|(i, ty)| {
+            .map(|(i, arg)| {
                 let lab = format!("arg{i}");
                 let old = self.state.push_state(&StateElem::Label(&lab));
                 let name = self
@@ -562,7 +645,7 @@ fn test_{test_name}() {{
                     .clone()
                     .unwrap_or_else(|| lab.clone());
                 self.state.update_stats("name");
-                let res = self.pp_ty(ty, true);
+                let res = self.pp_ty(arg, true);
                 self.state.pop_state(old, StateElem::Label(&lab));
                 (name, res)
             })
@@ -598,18 +681,20 @@ fn test_{test_name}() {{
                 .map(|x| x.pretty(LINE_WIDTH).to_string())
                 .collect(),
             mode,
+            docs: syntax.map(|b| b.docs.clone()).unwrap_or_default(),
         };
         self.state.pop_state(old, StateElem::Label(id));
         res
     }
-    fn pp_actor(&mut self, actor: &Type) -> (Vec<Method>, Option<Vec<(String, String)>>) {
+
+    fn pp_actor(&mut self, actor: &Type) -> PpActorRet {
         let actor = self.state.env.trace_type(actor).unwrap();
         let init = if let TypeInner::Class(args, _) = actor.as_ref() {
             let old = self.state.push_state(&StateElem::Label("init"));
             let args: Vec<_> = args
                 .iter()
                 .enumerate()
-                .map(|(i, ty)| {
+                .map(|(i, arg)| {
                     let lab = format!("arg{i}");
                     let old = self.state.push_state(&StateElem::Label(&lab));
                     let name = self
@@ -619,7 +704,7 @@ fn test_{test_name}() {{
                         .clone()
                         .unwrap_or_else(|| lab.clone());
                     self.state.update_stats("name");
-                    let res = self.pp_ty(ty, true);
+                    let res = self.pp_ty(arg, true);
                     self.state.pop_state(old, StateElem::Label(&lab));
                     (name, res.pretty(LINE_WIDTH).to_string())
                 })
@@ -629,22 +714,30 @@ fn test_{test_name}() {{
         } else {
             None
         };
-        let serv = self.state.env.as_service(&actor).unwrap();
+
         let mut res = Vec::new();
+        let serv = self.state.env.as_service(&actor).unwrap();
+        let syntax_actor = self.prog.resolve_actor().ok().flatten();
+        let syntax_methods = actor_methods(syntax_actor.as_ref());
         for (id, func) in serv.iter() {
             let func = self.state.env.as_func(func).unwrap();
-            res.push(self.pp_function(id, func));
+            let syntax = syntax_methods.iter().find(|b| b.id == *id);
+            res.push(self.pp_function(id, func, syntax));
         }
-        (res, init)
+        (res, init, syntax_actor)
     }
 }
+
 #[derive(Serialize, Debug)]
 pub struct Output {
     pub type_defs: String,
     pub methods: Vec<Method>,
     pub init_args: Option<Vec<(String, String)>>,
     pub tests: String,
+    pub actor_docs: Vec<String>,
+    pub service_name: Option<String>,
 }
+
 #[derive(Serialize, Debug)]
 pub struct Method {
     pub name: String,
@@ -652,12 +745,20 @@ pub struct Method {
     pub args: Vec<(String, String)>,
     pub rets: Vec<String>,
     pub mode: String,
+    pub docs: Vec<String>,
 }
-pub fn emit_bindgen(tree: &Config, env: &TypeEnv, actor: &Option<Type>) -> (Output, Vec<String>) {
+
+pub fn emit_bindgen(
+    tree: &Config,
+    env: &TypeEnv,
+    actor: &Option<Type>,
+    prog: &IDLMergedProg,
+) -> (Output, Vec<String>) {
     let mut state = NominalState {
         state: crate::configs::State::new(&tree.0, env),
+        generated_types: BTreeMap::new(),
     };
-    let (env, actor) = state.nominalize_all(actor);
+    let (env, actor) = state.nominalize_all(actor, prog);
     let old_stats = state.state.stats.clone();
     let def_list = if let Some(actor) = &actor {
         chase_actor(&env, actor).unwrap()
@@ -667,16 +768,21 @@ pub fn emit_bindgen(tree: &Config, env: &TypeEnv, actor: &Option<Type>) -> (Outp
     let recs = infer_rec(&env, &def_list).unwrap();
     let mut state = State {
         state: crate::configs::State::new(&tree.0, &env),
+        prog,
+        generated_types: state.generated_types,
         recs,
         tests: BTreeMap::new(),
     };
     state.state.stats = old_stats;
     let defs = state.pp_defs(&def_list);
-    let (methods, init_args) = if let Some(actor) = &actor {
-        state.pp_actor(actor)
+    let (methods, init_args, actor_docs) = if let Some(actor) = &actor {
+        let (meths, args, syntax_actor) = state.pp_actor(actor);
+        let docs = syntax_actor.map(|a| a.docs.clone()).unwrap_or_default();
+        (meths, args, docs)
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, Vec::new())
     };
+    let service_name = state.state.config.name.clone();
     let tests = state.tests.into_values().collect::<Vec<_>>().join("\n");
     let unused = state.state.report_unused();
     (
@@ -685,6 +791,8 @@ pub fn emit_bindgen(tree: &Config, env: &TypeEnv, actor: &Option<Type>) -> (Outp
             methods,
             init_args,
             tests,
+            actor_docs,
+            service_name,
         },
         unused,
     )
@@ -693,12 +801,14 @@ pub fn output_handlebar(output: Output, config: ExternalConfig, template: &str) 
     let hbs = get_hbs();
     #[derive(Serialize)]
     struct HBOutput {
-        #[serde(flatten)]
-        external: BTreeMap<String, String>,
         type_defs: String,
         methods: Vec<Method>,
         init_args: Option<Vec<(String, String)>>,
         tests: String,
+        actor_docs: Vec<String>,
+        service_name: String,
+        #[serde(flatten)]
+        external: BTreeMap<String, String>,
     }
     let data = HBOutput {
         type_defs: output.type_defs,
@@ -706,6 +816,8 @@ pub fn output_handlebar(output: Output, config: ExternalConfig, template: &str) 
         external: config.0,
         init_args: output.init_args,
         tests: output.tests,
+        actor_docs: output.actor_docs,
+        service_name: output.service_name.unwrap_or_else(|| "service".to_string()),
     };
     hbs.render_template(template, &data).unwrap()
 }
@@ -722,8 +834,8 @@ impl Default for ExternalConfig {
         Self(
             [
                 ("candid_crate", "candid"),
-                ("service_name", "service"),
                 ("target", "canister_call"),
+                ("doc_comment_prefix", DOC_COMMENT_PREFIX),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -735,6 +847,7 @@ pub fn compile(
     tree: &Config,
     env: &TypeEnv,
     actor: &Option<Type>,
+    prog: &IDLMergedProg,
     mut external: ExternalConfig,
 ) -> (String, Vec<String>) {
     let source = match external.0.get("target").map(|s| s.as_str()) {
@@ -756,7 +869,7 @@ pub fn compile(
         }
         _ => unimplemented!(),
     };
-    let (output, unused) = emit_bindgen(tree, env, actor);
+    let (output, unused) = emit_bindgen(tree, env, actor, prog);
     (output_handlebar(output, external, &source), unused)
 }
 
@@ -786,12 +899,21 @@ fn path_to_var(path: &[TypePath]) -> String {
         .collect();
     name.join("_").to_case(Case::Pascal)
 }
-struct NominalState<'a> {
+
+struct NominalState<'a, 'b> {
     state: crate::configs::State<'a, BindingConfig>,
+    generated_types: GeneratedTypes<'b>,
 }
-impl NominalState<'_> {
+
+impl<'b> NominalState<'_, 'b> {
     // Convert structural typing to nominal typing to fit Rust's type system
-    fn nominalize(&mut self, env: &mut TypeEnv, path: &mut Vec<TypePath>, t: &Type) -> Type {
+    fn nominalize(
+        &mut self,
+        env: &mut TypeEnv,
+        path: &mut Vec<TypePath>,
+        t: &Type,
+        syntax: Option<&'b IDLType>,
+    ) -> Type {
         let elem = StateElem::Type(t);
         let old = if matches!(t.as_ref(), TypeInner::Func(_)) {
             // strictly speaking, we want to avoid func label from the main service. But this is probably good enough.
@@ -802,17 +924,28 @@ impl NominalState<'_> {
         let res = match t.as_ref() {
             TypeInner::Opt(ty) => {
                 path.push(TypePath::Opt);
-                let ty = self.nominalize(env, path, ty);
+                let syntax_ty = if let Some(IDLType::OptT(inner)) = syntax {
+                    Some(inner.as_ref())
+                } else {
+                    None
+                };
+                let ty = self.nominalize(env, path, ty, syntax_ty);
                 path.pop();
                 TypeInner::Opt(ty)
             }
             TypeInner::Vec(ty) => {
                 path.push(TypePath::Vec);
-                let ty = self.nominalize(env, path, ty);
+                let syntax_ty = if let Some(IDLType::VecT(inner)) = syntax {
+                    Some(inner.as_ref())
+                } else {
+                    None
+                };
+                let ty = self.nominalize(env, path, ty, syntax_ty);
                 path.pop();
                 TypeInner::Vec(ty)
             }
             TypeInner::Record(fs) => {
+                let syntax_fields = record_syntax_fields(syntax);
                 if matches!(
                     path.last(),
                     None | Some(TypePath::VariantField(_)) | Some(TypePath::Id(_))
@@ -825,7 +958,9 @@ impl NominalState<'_> {
                             let elem = StateElem::Label(&lab);
                             let old = self.state.push_state(&elem);
                             path.push(TypePath::RecordField(id.to_string()));
-                            let ty = self.nominalize(env, path, ty);
+                            let syntax_field = syntax_fields
+                                .and_then(|s| s.iter().find(|f| f.label == **id).map(|f| &f.typ));
+                            let ty = self.nominalize(env, path, ty, syntax_field);
                             path.pop();
                             self.state.pop_state(old, elem);
                             Field { id: id.clone(), ty }
@@ -844,12 +979,17 @@ impl NominalState<'_> {
                         env,
                         &mut vec![TypePath::Id(new_var.clone())],
                         &TypeInner::Record(fs.to_vec()).into(),
+                        syntax,
                     );
                     env.0.insert(new_var.clone(), ty);
+                    if let Some(syntax) = syntax {
+                        self.generated_types.insert(new_var.clone(), syntax);
+                    }
                     TypeInner::Var(new_var)
                 }
             }
             TypeInner::Variant(fs) => {
+                let syntax_fields = variant_syntax_fields(syntax);
                 let is_result = as_result(fs).is_some();
                 if matches!(path.last(), None | Some(TypePath::Id(_))) || is_result {
                     let fs: Vec<_> = fs
@@ -863,7 +1003,9 @@ impl NominalState<'_> {
                             } else {
                                 path.push(TypePath::VariantField(id.to_string()));
                             }
-                            let ty = self.nominalize(env, path, ty);
+                            let syntax_field = syntax_fields
+                                .and_then(|s| s.iter().find(|f| f.label == **id).map(|f| &f.typ));
+                            let ty = self.nominalize(env, path, ty, syntax_field);
                             path.pop();
                             self.state.pop_state(old, StateElem::Label(&lab));
                             Field { id: id.clone(), ty }
@@ -882,8 +1024,12 @@ impl NominalState<'_> {
                         env,
                         &mut vec![TypePath::Id(new_var.clone())],
                         &TypeInner::Variant(fs.to_vec()).into(),
+                        syntax,
                     );
                     env.0.insert(new_var.clone(), ty);
+                    if let Some(syntax) = syntax {
+                        self.generated_types.insert(new_var.clone(), syntax);
+                    }
                     TypeInner::Var(new_var)
                 }
             }
@@ -896,7 +1042,7 @@ impl NominalState<'_> {
                             .args
                             .into_iter()
                             .enumerate()
-                            .map(|(i, ty)| {
+                            .map(|(i, arg)| {
                                 let lab = format!("arg{i}");
                                 let old = self.state.push_state(&StateElem::Label(&lab));
                                 let idx = if i == 0 {
@@ -905,7 +1051,7 @@ impl NominalState<'_> {
                                     i.to_string()
                                 };
                                 path.push(TypePath::Func(format!("arg{idx}")));
-                                let ty = self.nominalize(env, path, &ty);
+                                let ty = self.nominalize(env, path, &arg, None);
                                 path.pop();
                                 self.state.pop_state(old, StateElem::Label(&lab));
                                 ty
@@ -924,7 +1070,7 @@ impl NominalState<'_> {
                                     i.to_string()
                                 };
                                 path.push(TypePath::Func(format!("ret{idx}")));
-                                let ty = self.nominalize(env, path, &ty);
+                                let ty = self.nominalize(env, path, &ty, None);
                                 path.pop();
                                 self.state.pop_state(old, StateElem::Label(&lab));
                                 ty
@@ -944,6 +1090,7 @@ impl NominalState<'_> {
                         env,
                         &mut vec![TypePath::Id(new_var.clone())],
                         &TypeInner::Func(func.clone()).into(),
+                        None,
                     );
                     env.0.insert(new_var.clone(), ty);
                     TypeInner::Var(new_var)
@@ -956,7 +1103,7 @@ impl NominalState<'_> {
                             let lab = meth.to_string();
                             let old = self.state.push_state(&StateElem::Label(&lab));
                             path.push(TypePath::Id(meth.to_string()));
-                            let ty = self.nominalize(env, path, ty);
+                            let ty = self.nominalize(env, path, ty, None);
                             path.pop();
                             self.state.pop_state(old, StateElem::Label(&lab));
                             (meth.clone(), ty)
@@ -975,25 +1122,33 @@ impl NominalState<'_> {
                         env,
                         &mut vec![TypePath::Id(new_var.clone())],
                         &TypeInner::Service(serv.clone()).into(),
+                        None,
                     );
                     env.0.insert(new_var.clone(), ty);
                     TypeInner::Var(new_var)
                 }
             },
-            TypeInner::Class(args, ty) => TypeInner::Class(
-                args.iter()
-                    .map(|ty| {
-                        let elem = StateElem::Label("init");
-                        let old = self.state.push_state(&elem);
-                        path.push(TypePath::Init);
-                        let ty = self.nominalize(env, path, ty);
-                        path.pop();
-                        self.state.pop_state(old, elem);
-                        ty
-                    })
-                    .collect(),
-                self.nominalize(env, path, ty),
-            ),
+            TypeInner::Class(args, ty) => {
+                let syntax_ty = if let Some(IDLType::ClassT(_, syntax_ty)) = syntax {
+                    Some(syntax_ty.as_ref())
+                } else {
+                    None
+                };
+                TypeInner::Class(
+                    args.iter()
+                        .map(|arg| {
+                            let elem = StateElem::Label("init");
+                            let old = self.state.push_state(&elem);
+                            path.push(TypePath::Init);
+                            let ty = self.nominalize(env, path, arg, None);
+                            path.pop();
+                            self.state.pop_state(old, elem);
+                            ty
+                        })
+                        .collect(),
+                    self.nominalize(env, path, ty, syntax_ty),
+                )
+            }
             t => t.clone(),
         }
         .into();
@@ -1003,21 +1158,27 @@ impl NominalState<'_> {
         res
     }
 
-    fn nominalize_all(&mut self, actor: &Option<Type>) -> (TypeEnv, Option<Type>) {
+    fn nominalize_all(
+        &mut self,
+        actor: &Option<Type>,
+        prog: &'b IDLMergedProg,
+    ) -> (TypeEnv, Option<Type>) {
         let mut res = TypeEnv(Default::default());
         for (id, ty) in self.state.env.0.iter() {
             let elem = StateElem::Label(id);
             let old = self.state.push_state(&elem);
-            let ty = self.nominalize(&mut res, &mut vec![TypePath::Id(id.clone())], ty);
+            let syntax = prog.lookup(id).map(|t| &t.typ);
+            let ty = self.nominalize(&mut res, &mut vec![TypePath::Id(id.clone())], ty, syntax);
             res.0.insert(id.to_string(), ty);
             self.state.pop_state(old, elem);
         }
         let actor = actor
             .as_ref()
-            .map(|ty| self.nominalize(&mut res, &mut vec![], ty));
+            .map(|ty| self.nominalize(&mut res, &mut vec![], ty, None));
         (res, actor)
     }
 }
+
 fn get_hbs() -> handlebars::Handlebars<'static> {
     use handlebars::*;
     let mut hbs = Handlebars::new();

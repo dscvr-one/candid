@@ -6,22 +6,25 @@ use pretty::RcDoc;
 use std::collections::BTreeSet;
 
 // The definition of tuple is language specific.
-pub(crate) fn is_tuple(t: &Type) -> bool {
+fn is_tuple(t: &Type) -> bool {
     match t.as_ref() {
-        TypeInner::Record(ref fs) => {
-            if fs.is_empty() {
-                return false;
-            }
-            for (i, field) in fs.iter().enumerate() {
-                if field.id.get_id() != (i as u32) {
-                    return false;
-                }
-            }
-            true
-        }
+        TypeInner::Record(ref fs) => is_tuple_fields(fs),
         _ => false,
     }
 }
+
+pub(crate) fn is_tuple_fields(fs: &[Field]) -> bool {
+    if fs.is_empty() {
+        return false;
+    }
+    for (i, field) in fs.iter().enumerate() {
+        if field.id.get_id() != (i as u32) {
+            return false;
+        }
+    }
+    true
+}
+
 static KEYWORDS: [&str; 64] = [
     "abstract",
     "arguments",
@@ -88,7 +91,7 @@ static KEYWORDS: [&str; 64] = [
     "with",
     "yield",
 ];
-pub(crate) fn ident(id: &str) -> RcDoc {
+pub(crate) fn ident(id: &str) -> RcDoc<'_> {
     if KEYWORDS.contains(&id) {
         str(id).append("_")
     } else {
@@ -96,7 +99,7 @@ pub(crate) fn ident(id: &str) -> RcDoc {
     }
 }
 
-fn pp_ty(ty: &Type) -> RcDoc {
+fn pp_ty(ty: &Type) -> RcDoc<'_> {
     use TypeInner::*;
     match ty.as_ref() {
         Null => str("IDL.Null"),
@@ -136,7 +139,7 @@ fn pp_ty(ty: &Type) -> RcDoc {
     }
 }
 
-fn pp_label(id: &SharedLabel) -> RcDoc {
+fn pp_label(id: &SharedLabel) -> RcDoc<'_> {
     match &**id {
         Label::Named(str) => quote_ident(str),
         Label::Id(n) | Label::Unnamed(n) => str("_")
@@ -146,32 +149,35 @@ fn pp_label(id: &SharedLabel) -> RcDoc {
     }
 }
 
-fn pp_field(field: &Field) -> RcDoc {
+fn pp_field(field: &Field) -> RcDoc<'_> {
     pp_label(&field.id)
         .append(kwd(":"))
         .append(pp_ty(&field.ty))
 }
 
-fn pp_fields(fs: &[Field]) -> RcDoc {
+fn pp_fields(fs: &[Field]) -> RcDoc<'_> {
     let fields = concat(fs.iter().map(pp_field), ",");
     enclose_space("({", fields, "})")
 }
 
-fn pp_function(func: &Function) -> RcDoc {
+fn pp_function(func: &Function) -> RcDoc<'_> {
     let args = pp_args(&func.args);
-    let rets = pp_args(&func.rets);
+    let rets = pp_rets(&func.rets);
     let modes = pp_modes(&func.modes);
-    let items = [args, rets, modes];
-    let doc = concat(items.iter().cloned(), ",");
+    let doc = concat([args, rets, modes].into_iter(), ",");
     enclose("(", doc, ")").nest(INDENT_SPACE)
 }
 
-fn pp_args(args: &[Type]) -> RcDoc {
+fn pp_args(args: &[Type]) -> RcDoc<'_> {
     let doc = concat(args.iter().map(pp_ty), ",");
     enclose("[", doc, "]")
 }
 
-fn pp_modes(modes: &[candid::types::FuncMode]) -> RcDoc {
+fn pp_rets(args: &[Type]) -> RcDoc<'_> {
+    pp_args(args)
+}
+
+fn pp_modes(modes: &[candid::types::FuncMode]) -> RcDoc<'_> {
     let doc = concat(
         modes
             .iter()
@@ -181,7 +187,7 @@ fn pp_modes(modes: &[candid::types::FuncMode]) -> RcDoc {
     enclose("[", doc, "]")
 }
 
-fn pp_service(serv: &[(String, Type)]) -> RcDoc {
+fn pp_service(serv: &[(String, Type)]) -> RcDoc<'_> {
     let doc = concat(
         serv.iter()
             .map(|(id, func)| quote_ident(id).append(kwd(":")).append(pp_ty(func))),
@@ -256,7 +262,7 @@ pub fn compile(env: &TypeEnv, actor: &Option<Type>) -> String {
             let init_defs = chase_types(env, init).unwrap();
             let init_recs = infer_rec(env, &init_defs).unwrap();
             let init_defs_doc = pp_defs(env, &init_defs, &init_recs);
-            let init_doc = kwd("return").append(pp_args(init)).append(";");
+            let init_doc = kwd("return").append(pp_rets(init)).append(";");
             let init_doc = init_defs_doc.append(init_doc);
             let init_doc =
                 str("export const init = ({ IDL }) => ").append(enclose_space("{", init_doc, "};"));
@@ -290,7 +296,7 @@ pub mod value {
             _ => false,
         }
     }
-    fn pp_label(id: &Label) -> RcDoc {
+    fn pp_label(id: &Label) -> RcDoc<'_> {
         match id {
             Label::Named(str) => quote_ident(str),
             Label::Id(n) | Label::Unnamed(n) => str("_")
@@ -299,17 +305,17 @@ pub mod value {
                 .append(RcDoc::space()),
         }
     }
-    fn pp_field(field: &IDLField) -> RcDoc {
+    fn pp_field(field: &IDLField) -> RcDoc<'_> {
         pp_label(&field.id)
             .append(": ")
             .append(pp_value(&field.val))
     }
 
-    fn pp_fields(fields: &[IDLField]) -> RcDoc {
+    fn pp_fields(fields: &[IDLField]) -> RcDoc<'_> {
         concat(fields.iter().map(pp_field), ",")
     }
 
-    pub fn pp_value(v: &IDLValue) -> RcDoc {
+    pub fn pp_value(v: &IDLValue) -> RcDoc<'_> {
         use IDLValue::*;
         match v {
             Number(_) | Int(_) | Nat(_) | Int64(_) | Nat64(_) => {
@@ -354,102 +360,8 @@ pub mod value {
         }
     }
 
-    pub fn pp_args(args: &IDLArgs) -> RcDoc {
+    pub fn pp_args(args: &IDLArgs) -> RcDoc<'_> {
         let body = concat(args.args.iter().map(pp_value), ",");
         enclose("[", body, "]")
-    }
-}
-
-pub mod test {
-    use super::value;
-    use crate::test::{HostAssert, HostTest, Test};
-    use candid::pretty::utils::*;
-    use candid::TypeEnv;
-    use pretty::RcDoc;
-
-    fn pp_hex(bytes: &[u8]) -> RcDoc {
-        str("Buffer.from('")
-            .append(RcDoc::as_string(hex::encode(bytes)))
-            .append("', 'hex')")
-    }
-    fn pp_encode<'a>(args: &'a candid::IDLArgs, tys: &'a [candid::types::Type]) -> RcDoc<'a> {
-        let vals = value::pp_args(args);
-        let tys = super::pp_args(tys);
-        let items = [tys, vals];
-        let params = concat(items.iter().cloned(), ",");
-        str("IDL.encode").append(enclose("(", params, ")"))
-    }
-
-    fn pp_decode<'a>(bytes: &'a [u8], tys: &'a [candid::types::Type]) -> RcDoc<'a> {
-        let hex = pp_hex(bytes);
-        let tys = super::pp_args(tys);
-        let items = [tys, hex];
-        let params = concat(items.iter().cloned(), ",");
-        str("IDL.decode").append(enclose("(", params, ")"))
-    }
-
-    pub fn test_generate(test: Test) -> String {
-        let header = r#"// AUTO-GENERATED. DO NOT EDIT.
-// tslint:disable
-import * as IDL from './idl';
-import { Buffer } from 'buffer/';
-import { Principal } from './principal';
-"#;
-        let mut res = header.to_string();
-        let mut env = TypeEnv::new();
-        crate::check_prog(
-            &mut env,
-            &crate::IDLProg {
-                decs: test.defs,
-                actor: None,
-            },
-        )
-        .unwrap();
-        res += &super::compile(&env, &None);
-        for (i, assert) in test.asserts.iter().enumerate() {
-            let mut types = Vec::new();
-            for ty in assert.typ.iter() {
-                types.push(crate::typing::ast_to_type(&env, ty).unwrap());
-            }
-            let host = HostTest::from_assert(assert, &env, &types);
-            let mut expects = Vec::new();
-            for cmd in host.asserts.iter() {
-                use HostAssert::*;
-                let test_func = match cmd {
-                    Encode(args, tys, _, _) | NotEncode(args, tys) => {
-                        let items = [super::pp_args(tys), pp_encode(args, tys)];
-                        let params = concat(items.iter().cloned(), ",");
-                        str("IDL.decode").append(enclose("(", params, ")"))
-                    }
-                    Decode(bytes, tys, _, _) | NotDecode(bytes, tys) => pp_decode(bytes, tys),
-                };
-                let (test_func, predicate) = match cmd {
-                    Encode(_, _, true, _) | Decode(_, _, true, _) => (test_func, str(".toEqual")),
-                    Encode(_, _, false, _) | Decode(_, _, false, _) => {
-                        (test_func, str(".not.toEqual"))
-                    }
-                    NotEncode(_, _) | NotDecode(_, _) => {
-                        (str("() => ").append(test_func), str(".toThrow"))
-                    }
-                };
-                let expected = match cmd {
-                    Encode(_, tys, _, bytes) => pp_decode(bytes, tys),
-                    Decode(_, _, _, vals) => value::pp_args(vals),
-                    NotEncode(_, _) | NotDecode(_, _) => RcDoc::nil(),
-                };
-                let expect = enclose("expect(", test_func, ")")
-                    .append(predicate)
-                    .append(enclose("(", expected, ");"));
-                expects.push(expect);
-            }
-            let body = RcDoc::intersperse(expects.iter().cloned(), RcDoc::hardline());
-            let body = str("test('")
-                .append(format!("{} {}", i + 1, host.desc))
-                .append("', () => ")
-                .append(enclose_space("{", body, "});"))
-                .append(RcDoc::hardline());
-            res += &body.pretty(LINE_WIDTH).to_string();
-        }
-        res
     }
 }

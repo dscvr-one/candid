@@ -230,6 +230,10 @@ impl types::Compound for Compound<'_> {
         use crate::types::Serializer;
         self.ser.serialize_blob(blob)
     }
+    fn try_write_raw_elements(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.ser.write(bytes)?;
+        Ok(true)
+    }
 }
 
 /// A structure for serializing Rust values to IDL types.
@@ -336,6 +340,9 @@ impl TypeSerialize {
             }
             TypeInner::Func(ref func) => {
                 for ty in func.args.iter().chain(func.rets.iter()) {
+                    self.build_type(ty)?;
+                }
+                for ty in &func.rets {
                     self.build_type(ty)?;
                 }
                 sleb128_encode(&mut buf, Opcode::Func as i64)?;

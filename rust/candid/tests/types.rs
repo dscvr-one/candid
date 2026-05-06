@@ -170,6 +170,7 @@ pub struct List<T> {
 
 #[test]
 fn test_func() {
+    /// Doc comment for 🐂
     #[candid_method(query, rename = "🐂")]
     fn test(a: String, b: i32) -> (String, i32) {
         (a, b)
@@ -186,8 +187,8 @@ fn test_func() {
         pub struct Wrap(List<i8>);
         #[derive(CandidType)]
         pub struct NamedStruct {
-            a: u16,
-            b: i32,
+            pub a: u16,
+            pub b: i32,
         }
         #[derive(CandidType)]
         pub enum A {
@@ -202,21 +203,57 @@ fn test_func() {
         }
     }
     use internal::A;
+    /// Doc comment for id_variant
     #[candid::candid_method]
     fn id_variant(_: &[internal::A]) -> Result<((A,), A), String> {
         unreachable!()
     }
+    /// Doc comment for oneway,
+    /// on multiple lines
     #[candid_method(oneway)]
     fn oneway(_: &str) {
         unreachable!()
     }
 
+    /// Doc comment for id_struct
     #[candid_method(query)]
     fn id_struct(_: (List<u8>,)) -> Result<List<u8>, candid::Empty> {
         unreachable!()
     }
+    /// Doc comment for id_struct_composite
     #[candid_method(composite_query)]
     fn id_struct_composite(_: (List<u8>,)) -> Result<List<u8>, candid::Empty> {
+        unreachable!()
+    }
+
+    /// Doc comment
+    /**
+     * even with blocks
+     * in the middle
+     */
+    /// and a closing line comment
+    #[candid_method]
+    fn id_tuple_destructure((a, b): (u8, u8)) -> (u8, u8) {
+        (a, b)
+    }
+
+    /**
+     * Block doc comment,
+     * on multiple lines.
+     * The * at the start of the line will be reflected in the generated doc comment.
+     */
+    #[candid_method]
+    fn id_struct_destructure(internal::NamedStruct { a, b }: internal::NamedStruct) -> (u16, i32) {
+        (a, b)
+    }
+
+    ///
+    /// Empty lines
+    ///
+    /// are preserved
+    ///
+    #[candid_method]
+    fn id_unused_arg(_a: u8) -> Result<List<u8>, candid::Empty> {
         unreachable!()
     }
 
@@ -242,15 +279,38 @@ type Result = variant { Ok : List; Err : empty };
 type Result_1 = variant { Ok : record { record { A }; A }; Err : text };
 type Wrap = record { head : int8; tail : opt Box };
 service : (List_2) -> {
+  // Doc comment for id_struct
   id_struct : (record { List }) -> (Result) query;
+  // Doc comment for id_struct_composite
   id_struct_composite : (record { List }) -> (Result) composite_query;
+  // 
+  // * Block doc comment,
+  // * on multiple lines.
+  // * The * at the start of the line will be reflected in the generated doc comment.
+  // 
+  id_struct_destructure : (NamedStruct) -> (nat16, int32);
+  // Doc comment
+  // 
+  // * even with blocks
+  // * in the middle
+  // 
+  // and a closing line comment
+  id_tuple_destructure : (record { nat8; nat8 }) -> (nat8, nat8);
+  // 
+  // Empty lines
+  // 
+  // are preserved
+  // 
+  id_unused_arg : (nat8) -> (Result);
+  // Doc comment for id_variant
   id_variant : (vec A) -> (Result_1);
+  // Doc comment for oneway,
+  // on multiple lines
   "oneway" : (text) -> () oneway;
+  // Doc comment for 🐂
   "🐂" : (text, int32) -> (text, int32) query;
 }"#;
     assert_eq!(expected, __export_service());
-    //println!("{}", __export_service());
-    //assert!(false);
 }
 
 #[test]
@@ -270,8 +330,129 @@ fn test_counter() {
         fn read(&self) -> usize {
             self.counter
         }
+        #[candid_method]
+        fn set(&mut self, value: usize) {
+            self.counter = value;
+        }
     }
     candid::export_service!();
-    let expected = "service : { inc : () -> (); read : () -> (nat64) query }";
+    let expected = "service : { inc : () -> (); read : () -> (nat64) query; set : (nat64) -> () }";
     assert_eq!(expected, __export_service());
+}
+
+#[test]
+fn test_export_service_type_and_field_docs() {
+    /// Status docs.
+    #[derive(CandidType, Deserialize)]
+    enum Status {
+        /// Account is active.
+        Active,
+        /// Account is banned.
+        Banned(String),
+    }
+
+    /// User payload docs.
+    #[derive(CandidType, Deserialize)]
+    struct User {
+        /// Stable identifier.
+        id: u64,
+        /// Display name.
+        name: String,
+    }
+
+    /// Lookup docs.
+    #[candid_method(query)]
+    fn lookup(_: User) -> Status {
+        unreachable!()
+    }
+
+    candid::export_service!();
+    let expected = r#"// Status docs.
+type Status = variant {
+  // Account is active.
+  Active;
+  // Account is banned.
+  Banned : text;
+};
+// User payload docs.
+type User = record {
+  // Stable identifier.
+  id : nat64;
+  // Display name.
+  name : text;
+};
+service : {
+  // Lookup docs.
+  lookup : (User) -> (Status) query;
+}"#;
+    assert_eq!(expected, __export_service());
+}
+
+#[test]
+fn test_exported_did_parses_with_docs_attached() {
+    use candid_parser::syntax::{Dec, IDLProg, IDLType};
+
+    /// Status docs.
+    #[derive(CandidType, Deserialize)]
+    enum Status {
+        /// Account is active.
+        Active,
+        /// Account is banned.
+        Banned(String),
+    }
+
+    /// User payload docs.
+    #[derive(CandidType, Deserialize)]
+    struct User {
+        /// Stable identifier.
+        id: u64,
+        /// Display name.
+        name: String,
+    }
+
+    /// Lookup docs.
+    #[candid_method(query)]
+    fn lookup(_: User) -> Status {
+        unreachable!()
+    }
+
+    candid::export_service!();
+    let ast: IDLProg = __export_service().parse().unwrap();
+
+    let status = ast
+        .decs
+        .iter()
+        .find_map(|dec| match dec {
+            Dec::TypD(binding) if binding.id == "Status" => Some(binding),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(status.docs, vec!["Status docs."]);
+    let IDLType::VariantT(status_fields) = &status.typ else {
+        panic!("expected Status to be a variant");
+    };
+    assert_eq!(status_fields[0].docs, vec!["Account is active."]);
+    assert_eq!(status_fields[1].docs, vec!["Account is banned."]);
+
+    let user = ast
+        .decs
+        .iter()
+        .find_map(|dec| match dec {
+            Dec::TypD(binding) if binding.id == "User" => Some(binding),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(user.docs, vec!["User payload docs."]);
+    let IDLType::RecordT(user_fields) = &user.typ else {
+        panic!("expected User to be a record");
+    };
+    assert_eq!(user_fields[0].docs, vec!["Stable identifier."]);
+    assert_eq!(user_fields[1].docs, vec!["Display name."]);
+
+    let actor = ast.actor.unwrap();
+    let IDLType::ServT(methods) = &actor.typ else {
+        panic!("expected actor to be a service");
+    };
+    assert_eq!(methods[0].id, "lookup");
+    assert_eq!(methods[0].docs, vec!["Lookup docs."]);
 }

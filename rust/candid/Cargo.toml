@@ -1,6 +1,7 @@
 [package]
 name = "candid"
-version = "0.10.13"
+# sync with the version in `candid_derive/Cargo.toml`
+version = "0.10.27"
 edition = "2021"
 rust-version.workspace = true
 authors = ["DFINITY Team"]
@@ -15,7 +16,7 @@ keywords = ["internet-computer", "idl", "candid", "dfinity"]
 include = ["src", "Cargo.toml", "LICENSE", "README.md"]
 
 [dependencies]
-candid_derive = { path = "../candid_derive", version = "=0.6.6" }
+candid_derive = { path = "../candid_derive", version = "=0.10.27" }
 ic_principal = { path = "../ic_principal", version = "0.1.0" }
 binread = { version = "2.2", features = ["debug_template"] }
 byteorder = "1.5.0"
@@ -31,7 +32,7 @@ pretty = { workspace = true, optional = true }
 num-bigint = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 stacker = "0.1"
 
 [dev-dependencies]
@@ -67,3 +68,6 @@ required-features = ["bignum"]
 features = ["all"]
 # defines the configuration attribute `docsrs`
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

@@ -1,10 +1,15 @@
+use std::{cell::RefCell, collections::HashMap, mem, rc::Rc};
+
 use lalrpop_util::ParseError;
 use logos::{Lexer, Logos};
 
+const LINE_COMMENT_PREFIX: &str = "//";
+
 #[derive(Logos, Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
 #[logos(skip r"[ \t\r\n]+")]
-#[logos(skip r"//[^\n]*")] // line comment
 pub enum Token {
+    #[regex(r"//[^\n]*")] // must start with `LINE_COMMENT_PREFIX`
+    LineComment,
     #[token("/*")]
     StartComment,
     #[token("=")]
@@ -118,22 +123,83 @@ fn parse_number(lex: &mut Lexer<Token>) -> String {
     }
 }
 
+fn parse_doc_comment(lex: &Lexer<Token>) -> String {
+    lex.slice()
+        .trim_start_matches(LINE_COMMENT_PREFIX)
+        .trim()
+        .to_string()
+}
+
+pub type TriviaMap = Rc<RefCell<HashMap<usize, Vec<String>>>>;
+
 pub struct Tokenizer<'input> {
     lex: Lexer<'input, Token>,
+    comment_buffer: Vec<String>,
+    trivia: Option<TriviaMap>,
+    last_comment_end: Option<usize>,
+    last_token_line_end: Option<usize>,
 }
+
 impl<'input> Tokenizer<'input> {
     pub fn new(input: &'input str) -> Self {
         let lex = Token::lexer(input);
-        Tokenizer { lex }
+        Tokenizer {
+            lex,
+            comment_buffer: vec![],
+            trivia: None,
+            last_comment_end: None,
+            last_token_line_end: None,
+        }
+    }
+
+    pub fn new_with_trivia(input: &'input str, trivia: TriviaMap) -> Self {
+        let lex = Token::lexer(input);
+        Tokenizer {
+            lex,
+            comment_buffer: vec![],
+            trivia: Some(trivia),
+            last_comment_end: None,
+            last_token_line_end: None,
+        }
+    }
+
+    /// Count newlines between two positions in the source
+    fn count_newlines_between(&self, start: usize, end: usize) -> usize {
+        let source = self.lex.source();
+        if start < end && end <= source.len() {
+            source[start..end].chars().filter(|&c| c == '\n').count()
+        } else {
+            0
+        }
+    }
+
+    /// Check if there's a blank line (or more) between the end of the last comment
+    /// and the start of the current token
+    fn has_blank_line_before_token(&self, token_start: usize) -> bool {
+        self.last_comment_end
+            .map(|end| self.count_newlines_between(end, token_start) >= 2)
+            .unwrap_or(false)
+    }
+
+    /// Check if the comment is on the same line as the previous token (inline comment)
+    fn is_inline_comment(&self, comment_start: usize) -> bool {
+        self.last_token_line_end
+            .map(|line_end| comment_start <= line_end)
+            .unwrap_or(false)
+    }
+
+    /// Find the end of the line containing the given position
+    fn find_line_end(&self, pos: usize) -> usize {
+        let source = self.lex.source();
+        source[pos..]
+            .find('\n')
+            .map(|offset| pos + offset)
+            .unwrap_or(source.len())
     }
 }
 
 pub type Span = std::ops::Range<usize>;
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Spanned<T> {
-    pub span: Span,
-    pub value: T,
-}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LexicalError {
     pub err: String,
@@ -179,6 +245,16 @@ impl Iterator for Tokenizer<'_> {
                 let err = format!("Unknown token {}", self.lex.slice());
                 Some(Err(LexicalError::new(err, span)))
             }
+            Ok(Token::LineComment) => {
+                if self.trivia.is_some() && !self.is_inline_comment(span.start) {
+                    if self.has_blank_line_before_token(span.start) {
+                        self.comment_buffer.clear();
+                    }
+                    self.comment_buffer.push(parse_doc_comment(&self.lex));
+                    self.last_comment_end = Some(span.end);
+                }
+                self.next()
+            }
             Ok(Token::StartComment) => {
                 let mut lex = self.lex.to_owned().morph::<Comment>();
                 let mut nesting = 1;
@@ -201,6 +277,11 @@ impl Iterator for Tokenizer<'_> {
                     }
                 }
                 self.lex = lex.morph::<Token>();
+                if self.trivia.is_some() {
+                    // Update last_comment_end to skip over the block comment.
+                    // This prevents block comments from breaking doc comment continuity.
+                    self.last_comment_end = Some(self.lex.span().start);
+                }
                 self.next()
             }
             Ok(Token::StartString) => {
@@ -278,7 +359,25 @@ impl Iterator for Tokenizer<'_> {
                 self.lex = lex.morph::<Token>();
                 Some(Ok((span.start, Token::Text(result), self.lex.span().end)))
             }
-            Ok(token) => Some(Ok((span.start, token, span.end))),
+            Ok(token) => {
+                if self.trivia.is_some() {
+                    let has_blank_line = self.has_blank_line_before_token(span.start);
+                    if let Some(trivia) = &mut self.trivia {
+                        if !self.comment_buffer.is_empty() {
+                            if !has_blank_line {
+                                let content: Vec<String> = mem::take(&mut self.comment_buffer);
+                                trivia.borrow_mut().insert(span.start, content);
+                            } else {
+                                self.comment_buffer.clear();
+                            }
+                        }
+                        self.last_comment_end = None;
+                        self.last_token_line_end = Some(self.find_line_end(span.end));
+                    }
+                }
+
+                Some(Ok((span.start, token, span.end)))
+            }
         }
     }
 }

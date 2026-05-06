@@ -1,11 +1,12 @@
 use anyhow::{bail, Result};
-use candid_parser::candid::types::{subtype, Type};
 use candid_parser::{
-    configs::Configs,
-    parse_idl_args, parse_idl_value, pretty_check_file, pretty_parse, pretty_wrap,
-    types::{IDLType, IDLTypes},
-    typing::ast_to_type,
-    Error, IDLArgs, IDLValue, TypeEnv,
+    candid::types::{subtype, Type},
+    pretty_parse,
+    syntax::{IDLType, IDLTypes},
+};
+use candid_parser::{
+    configs::Configs, parse_idl_args, parse_idl_value, pretty_check_file, pretty_wrap,
+    typing::ast_to_type, Error, IDLArgs, IDLValue, TypeEnv,
 };
 use clap::Parser;
 use console::style;
@@ -40,14 +41,6 @@ enum Command {
         #[clap(short, long, num_args = 1.., value_delimiter = ',')]
         /// Specifies a subset of methods to generate bindings. Allowed format: "-m foo,bar", "-m foo bar", "-m foo -m bar"
         methods: Vec<String>,
-    },
-    /// Generate test suites for different languages
-    Test {
-        /// Specifies .test.did file for test suites generation
-        input: PathBuf,
-        #[clap(short, long, value_parser = ["js", "did"], default_value = "js")]
-        /// Specifies target language
-        target: String,
     },
     /// Compute the hash of a field name
     Hash { input: String },
@@ -128,7 +121,8 @@ impl TypeAnnotation {
     }
     fn get_types(&self, mode: Mode) -> candid_parser::Result<(TypeEnv, Vec<Type>)> {
         let (env, actor) = if let Some(ref file) = self.defs {
-            pretty_check_file(file)?
+            let (env, actor, _) = pretty_check_file(file)?;
+            (env, actor)
         } else {
             (TypeEnv::new(), None)
         };
@@ -187,9 +181,9 @@ fn main() -> Result<()> {
             previous,
             strict,
         } => {
-            let (mut env, opt_t1) = pretty_check_file(&input)?;
+            let (mut env, opt_t1, _) = pretty_check_file(&input)?;
             if let Some(previous) = previous {
-                let (env2, opt_t2) = pretty_check_file(&previous)?;
+                let (env2, opt_t2, _) = pretty_check_file(&previous)?;
                 match (opt_t1, opt_t2) {
                     (Some(t1), Some(t2)) => {
                         let mut gamma = HashSet::new();
@@ -197,7 +191,25 @@ fn main() -> Result<()> {
                         if strict {
                             subtype::equal(&mut gamma, &env, &t1, &t2)?;
                         } else {
-                            subtype::subtype(&mut gamma, &env, &t1, &t2)?;
+                            let errors = subtype::subtype_check_all(&mut gamma, &env, &t1, &t2);
+                            if !errors.is_empty() {
+                                let report = subtype::format_report(&errors);
+                                eprintln!(
+                                    "{} {} incompatible change{} found:\n",
+                                    style("Error:").red().bold(),
+                                    errors.len(),
+                                    if errors.len() == 1 { "" } else { "s" }
+                                );
+                                for line in report.lines() {
+                                    eprintln!("  {line}");
+                                }
+                                eprintln!();
+                                bail!(
+                                    "new interface is not backward compatible ({} breaking change{})",
+                                    errors.len(),
+                                    if errors.len() == 1 { "" } else { "s" }
+                                );
+                            }
                         }
                     }
                     _ => {
@@ -208,7 +220,8 @@ fn main() -> Result<()> {
         }
         Command::Subtype { defs, ty1, ty2 } => {
             let (env, _) = if let Some(file) = defs {
-                pretty_check_file(&file)?
+                let (env, actor, _) = pretty_check_file(&file)?;
+                (env, actor)
             } else {
                 (TypeEnv::new(), None)
             };
@@ -223,7 +236,7 @@ fn main() -> Result<()> {
             methods,
         } => {
             let configs = load_config(&config)?;
-            let (env, mut actor) = pretty_check_file(&input)?;
+            let (env, mut actor, prog) = pretty_check_file(&input)?;
             if !methods.is_empty() {
                 actor = Some(candid_parser::bindings::analysis::project_methods(
                     &env, &actor, methods,
@@ -231,9 +244,9 @@ fn main() -> Result<()> {
             }
             let content = match target.as_str() {
                 "js" => candid_parser::bindings::javascript::compile(&env, &actor),
-                "ts" => candid_parser::bindings::typescript::compile(&env, &actor),
-                "did" => candid_parser::pretty::candid::compile(&env, &actor),
-                "mo" => candid_parser::bindings::motoko::compile(&env, &actor),
+                "ts" => candid_parser::bindings::typescript::compile(&env, &actor, &prog),
+                "did" => candid_parser::syntax::pretty_print(&prog),
+                "mo" => candid_parser::bindings::motoko::compile(&env, &actor, &prog),
                 "rs" => {
                     use candid_parser::bindings::rust::{compile, Config, ExternalConfig};
                     let external = configs
@@ -241,7 +254,7 @@ fn main() -> Result<()> {
                         .map(|x| x.clone().try_into().unwrap())
                         .unwrap_or(ExternalConfig::default());
                     let config = Config::new(configs);
-                    let (res, unused) = compile(&config, &env, &actor, external);
+                    let (res, unused) = compile(&config, &env, &actor, &prog, external);
                     warn_unused(&unused);
                     res
                 }
@@ -255,23 +268,9 @@ fn main() -> Result<()> {
                         _ => unreachable!(),
                     };
                     external.0.insert("target".to_string(), target.to_string());
-                    let (res, unused) = compile(&config, &env, &actor, external);
+                    let (res, unused) = compile(&config, &env, &actor, &prog, external);
                     warn_unused(&unused);
                     res
-                }
-                _ => unreachable!(),
-            };
-            println!("{content}");
-        }
-        Command::Test { input, target } => {
-            let test = std::fs::read_to_string(&input)
-                .map_err(|_| Error::msg(format!("could not read file {}", input.display())))?;
-            let ast = pretty_parse::<candid_parser::test::Test>(input.to_str().unwrap(), &test)?;
-            let content = match target.as_str() {
-                "js" => candid_parser::bindings::javascript::test::test_generate(ast),
-                "did" => {
-                    candid_parser::test::check(ast)?;
-                    "".to_string()
                 }
                 _ => unreachable!(),
             };

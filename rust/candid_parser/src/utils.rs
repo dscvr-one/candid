@@ -1,6 +1,8 @@
 use crate::{check_prog, pretty_check_file, pretty_parse, Error, Result};
-use candid::types::TypeInner;
-use candid::{types::Type, TypeEnv};
+use candid::{
+    types::{Type, TypeInner},
+    TypeEnv,
+};
 use std::path::Path;
 
 pub enum CandidSource<'a> {
@@ -11,7 +13,10 @@ pub enum CandidSource<'a> {
 impl CandidSource<'_> {
     pub fn load(&self) -> Result<(TypeEnv, Option<Type>)> {
         Ok(match self {
-            CandidSource::File(path) => pretty_check_file(path)?,
+            CandidSource::File(path) => {
+                let (env, actor, _) = pretty_check_file(path)?;
+                (env, actor)
+            }
             CandidSource::Text(str) => {
                 let ast = pretty_parse("", str)?;
                 let mut env = TypeEnv::new();
@@ -32,6 +37,25 @@ pub fn service_compatible(new: CandidSource, old: CandidSource) -> Result<()> {
     let t2 = env.merge_type(env2, t2);
     candid::types::subtype::subtype(&mut gamma, &env, &t1, &t2)?;
     Ok(())
+}
+
+/// Check compatibility of two service types, returning **all** incompatibilities
+/// instead of stopping at the first one.
+///
+/// Returns an empty `Vec` when the new interface is backward-compatible with the old one.
+pub fn service_compatibility_report(
+    new: CandidSource,
+    old: CandidSource,
+) -> Result<Vec<candid::types::subtype::Incompatibility>> {
+    let (mut env, t1) = new.load()?;
+    let t1 = t1.ok_or_else(|| Error::msg("new interface has no main service type"))?;
+    let (env2, t2) = old.load()?;
+    let t2 = t2.ok_or_else(|| Error::msg("old interface has no main service type"))?;
+    let mut gamma = std::collections::HashSet::new();
+    let t2 = env.merge_type(env2, t2);
+    Ok(candid::types::subtype::subtype_check_all(
+        &mut gamma, &env, &t1, &t2,
+    ))
 }
 
 /// Check structural equality of two service types
@@ -80,7 +104,7 @@ pub fn get_metadata(env: &TypeEnv, serv: &Option<Type>) -> Option<String> {
 /// Merge canister metadata candid:args and candid:service into a service constructor.
 /// If candid:service already contains init args, returns the original did file.
 pub fn merge_init_args(candid: &str, init: &str) -> Result<(TypeEnv, Type)> {
-    use crate::{types::IDLInitArgs, typing::check_init_args};
+    use crate::{syntax::IDLInitArgs, typing::check_init_args};
     use candid::types::TypeInner;
     let candid = CandidSource::Text(candid);
     let (env, serv) = candid.load()?;
@@ -101,7 +125,7 @@ pub fn merge_init_args(candid: &str, init: &str) -> Result<(TypeEnv, Type)> {
 /// Note that this only checks structural equality, not equivalence. For recursive types, it may reject
 /// an unrolled type.
 pub fn check_rust_type<T: candid::CandidType>(candid_args: &str) -> Result<()> {
-    use crate::{types::IDLInitArgs, typing::check_init_args};
+    use crate::{syntax::IDLInitArgs, typing::check_init_args};
     use candid::types::{internal::TypeContainer, subtype::equal, TypeEnv};
     let parsed = candid_args.parse::<IDLInitArgs>()?;
     let mut env = TypeEnv::new();

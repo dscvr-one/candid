@@ -1,9 +1,15 @@
-use super::types::*;
-use crate::{pretty_parse, Error, Result};
+use crate::{
+    pretty_parse,
+    syntax::{
+        Binding, Dec, IDLActorType, IDLInitArgs, IDLMergedProg, IDLProg, IDLType, PrimType,
+        TypeField,
+    },
+    Error, Result,
+};
 use candid::types::{Field, Function, Type, TypeEnv, TypeInner};
-use candid::utils::check_unique;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use candid::utils::check_unique;
 
 pub struct Env<'a> {
     pub te: &'a mut TypeEnv,
@@ -11,7 +17,7 @@ pub struct Env<'a> {
 }
 
 /// Convert candid AST to internal Type
-pub fn ast_to_type(env: &TypeEnv, ast: &super::types::IDLType) -> Result<Type> {
+pub fn ast_to_type(env: &TypeEnv, ast: &IDLType) -> Result<Type> {
     let env = Env {
         te: &mut env.clone(),
         pre: false,
@@ -68,8 +74,8 @@ pub fn check_type(env: &Env, t: &IDLType) -> Result<Type> {
         IDLType::PrincipalT => Ok(TypeInner::Principal.into()),
         IDLType::FuncT(func) => {
             let mut t1 = Vec::new();
-            for t in func.args.iter() {
-                t1.push(check_type(env, t)?);
+            for arg in func.args.iter() {
+                t1.push(check_type(env, arg)?);
             }
             let mut t2 = Vec::new();
             for t in func.rets.iter() {
@@ -132,7 +138,7 @@ fn check_meths(env: &Env, ms: &[Binding]) -> Result<Vec<(String, Type)>> {
 fn check_defs(env: &mut Env, decs: &[Dec]) -> Result<()> {
     for dec in decs.iter() {
         match dec {
-            Dec::TypD(Binding { id, typ }) => {
+            Dec::TypD(Binding { id, typ, docs: _ }) => {
                 let t = check_type(env, typ)?;
                 env.te.0.insert(id.to_string(), t);
             }
@@ -165,9 +171,83 @@ fn check_cycle(env: &TypeEnv) -> Result<()> {
     Ok(())
 }
 
+fn validate_func(env: &TypeEnv, seen: &mut BTreeMap<String, bool>, func: &Function) -> Result<()> {
+    for arg in func.args.iter() {
+        validate_type(env, seen, arg)?;
+    }
+    for ret in func.rets.iter() {
+        validate_type(env, seen, ret)?;
+    }
+    Ok(())
+}
+
+fn validate_type(env: &TypeEnv, seen: &mut BTreeMap<String, bool>, t: &Type) -> Result<()> {
+    match t.as_ref() {
+        TypeInner::Null
+        | TypeInner::Bool
+        | TypeInner::Nat
+        | TypeInner::Int
+        | TypeInner::Nat8
+        | TypeInner::Nat16
+        | TypeInner::Nat32
+        | TypeInner::Nat64
+        | TypeInner::Int8
+        | TypeInner::Int16
+        | TypeInner::Int32
+        | TypeInner::Int64
+        | TypeInner::Float32
+        | TypeInner::Float64
+        | TypeInner::Text
+        | TypeInner::Reserved
+        | TypeInner::Empty
+        | TypeInner::Unknown
+        | TypeInner::Principal
+        | TypeInner::Future
+        | TypeInner::Knot(_) => Ok(()),
+        TypeInner::Var(id) => match seen.get(id) {
+            Some(true) | Some(false) => Ok(()),
+            None => {
+                seen.insert(id.clone(), false);
+                let res = validate_type(env, seen, env.find_type(id)?);
+                seen.insert(id.clone(), true);
+                res
+            }
+        },
+        TypeInner::Opt(ty) | TypeInner::Vec(ty) => validate_type(env, seen, ty),
+        TypeInner::Record(fields) | TypeInner::Variant(fields) => {
+            for field in fields.iter() {
+                validate_type(env, seen, &field.ty)?;
+            }
+            Ok(())
+        }
+        TypeInner::Func(func) => validate_func(env, seen, func),
+        TypeInner::Service(methods) => {
+            for (_, ty) in methods.iter() {
+                let func = env.as_func(ty)?;
+                validate_func(env, seen, func)?;
+            }
+            Ok(())
+        }
+        TypeInner::Class(args, ty) => {
+            for arg in args.iter() {
+                validate_type(env, seen, arg)?;
+            }
+            validate_type(env, seen, ty)
+        }
+    }
+}
+
+fn validate_decs(env: &TypeEnv) -> Result<()> {
+    let mut seen = BTreeMap::new();
+    for ty in env.0.values() {
+        validate_type(env, &mut seen, ty)?;
+    }
+    Ok(())
+}
+
 fn check_decs(env: &mut Env, decs: &[Dec]) -> Result<()> {
     for dec in decs.iter() {
-        if let Dec::TypD(Binding { id, typ: _ }) = dec {
+        if let Dec::TypD(Binding { id, .. }) = dec {
             let duplicate = env.te.0.insert(id.to_string(), TypeInner::Unknown.into());
             if duplicate.is_some() {
                 return Err(Error::msg(format!("duplicate binding for {id}")));
@@ -178,12 +258,12 @@ fn check_decs(env: &mut Env, decs: &[Dec]) -> Result<()> {
     check_defs(env, decs)?;
     check_cycle(env.te)?;
     env.pre = false;
-    check_defs(env, decs)?;
+    validate_decs(env.te)?;
     Ok(())
 }
 
-fn check_actor(env: &Env, actor: &Option<IDLType>) -> Result<Option<Type>> {
-    match actor {
+fn check_actor(env: &Env, actor: &Option<IDLActorType>) -> Result<Option<Type>> {
+    match actor.as_ref().map(|a| &a.typ) {
         None => Ok(None),
         Some(IDLType::ClassT(ts, t)) => {
             let mut args = Vec::new();
@@ -208,7 +288,8 @@ fn resolve_path(base: &Path, file_str: &str) -> PathBuf {
     if file.is_absolute() {
         file
     } else {
-        std::fs::canonicalize(base.join(file)).expect(&format!("cannot canonicalize {file_str}"))
+        // std::fs::canonicalize(base.join(file)).expect(&format!("cannot canonicalize {file_str}"))
+        base.join(file_str)
     }
 }
 
@@ -217,7 +298,7 @@ fn load_imports(
     base: &Path,
     visited: &mut BTreeMap<PathBuf, bool>,
     prog: &IDLProg,
-    list: &mut Vec<(PathBuf, String)>,
+    list: &mut Vec<(PathBuf, String, IDLProg)>,
 ) -> Result<()> {
     for dec in prog.decs.iter() {
         let include_serv = matches!(dec, Dec::ImportServ(_));
@@ -229,14 +310,14 @@ fn load_imports(
                     visited.insert(path.clone(), include_serv);
                     let code = std::fs::read_to_string(&path)
                         .map_err(|_| Error::msg(format!("Cannot import {file:?}")))?;
-                    let code = if is_pretty {
+                    let prog = if is_pretty {
                         pretty_parse::<IDLProg>(path.to_str().unwrap(), &code)?
                     } else {
                         code.parse::<IDLProg>()?
                     };
                     let base = path.parent().unwrap();
-                    load_imports(is_pretty, base, visited, &code, list)?;
-                    list.push((path, file.to_string()));
+                    load_imports(is_pretty, base, visited, &prog, list)?;
+                    list.push((path, file.to_string(), prog));
                 }
             }
         }
@@ -268,7 +349,7 @@ pub fn check_init_args(
     Ok(args)
 }
 
-fn merge_actor(
+fn _merge_actor(
     env: &Env,
     actor: &Option<Type>,
     imported: &Option<Type>,
@@ -304,7 +385,7 @@ fn merge_actor(
     }
 }
 
-fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>)> {
+fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
     let base = if file.is_absolute() {
         file.parent().unwrap().to_path_buf()
     } else {
@@ -324,43 +405,46 @@ fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, V
     let mut visited = BTreeMap::new();
     let mut imports = Vec::new();
     load_imports(is_pretty, &base, &mut visited, &prog, &mut imports)?;
-    let imports: Vec<_> = imports
-        .iter()
-        .map(|file| match visited.get(&file.0) {
-            Some(x) => (*x, &file.0, &file.1),
-            None => unreachable!(),
-        })
-        .collect();
+
+    let mut merged_prog: IDLMergedProg = IDLMergedProg::new(prog);
+    for (path, name, prog) in imports {
+        let include_service = visited.get(&path).unwrap();
+        merged_prog.merge(*include_service, name, prog)?;
+    }
+
     let mut te = TypeEnv::new();
     let mut env = Env {
         te: &mut te,
         pre: false,
     };
-    let mut actor: Option<Type> = None;
-    for (include_serv, path, name) in imports.iter() {
-        let code = std::fs::read_to_string(path)?;
-        let code = code.parse::<IDLProg>()?;
-        check_decs(&mut env, &code.decs)?;
-        if *include_serv {
-            let t = check_actor(&env, &code.actor)?;
-            actor = merge_actor(&env, &actor, &t, name)?;
-        }
-    }
-    check_decs(&mut env, &prog.decs)?;
-    let mut res = check_actor(&env, &prog.actor)?;
-    if actor.is_some() {
-        res = merge_actor(&env, &res, &actor, "")?;
-    }
-    Ok((te, res, imports.into_iter().map(|x| x.1.to_owned()).collect()))
+    // let mut actor: Option<Type> = None;
+    // for (include_serv, path, name) in imports.iter() {
+    //     let code = std::fs::read_to_string(path)?;
+    //     let code = code.parse::<IDLProg>()?;
+    //     check_decs(&mut env, &code.decs)?;
+    //     if *include_serv {
+    //         let t = check_actor(&env, &code.actor)?;
+    //         actor = merge_actor(&env, &actor, &t, name)?;
+    //     }
+    // }
+    // check_decs(&mut env, &prog.decs)?;
+    // let mut res = check_actor(&env, &prog.actor)?;
+    // if actor.is_some() {
+    //     res = merge_actor(&env, &res, &actor, "")?;
+    // }
+    // Ok((te, res, imports.into_iter().map(|x| x.1.to_owned()).collect()))
+    check_decs(&mut env, &merged_prog.decs())?;
+    let res = check_actor(&env, &merged_prog.resolve_actor()?)?;
+    Ok((te, res, merged_prog))
 }
 
 /// Type check did file including the imports.
-pub fn check_file(file: &Path) -> Result<(TypeEnv, Option<Type>)> {
-    check_file_(file, false).map(|(te, res, _)| (te, res))
+pub fn check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+    check_file_(file, false)
 }
-pub fn pretty_check_file(file: &Path) -> Result<(TypeEnv, Option<Type>)> {
-    check_file_(file, false).map(|(te, res, _)| (te, res))
+pub fn pretty_check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+    check_file_(file, true)
 }
-pub fn check_file_with_imports(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>)> {
+pub fn check_file_with_imports(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
     check_file_(file, false)
 }

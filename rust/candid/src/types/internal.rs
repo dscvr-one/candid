@@ -1,6 +1,7 @@
 use super::CandidType;
 use crate::idl_hash;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -16,7 +17,7 @@ impl TypeId {
     pub fn of<T: ?Sized>() -> Self {
         let name = std::any::type_name::<T>();
         TypeId {
-            id: TypeId::of::<T> as usize,
+            id: TypeId::of::<T> as *const () as usize,
             name,
         }
     }
@@ -69,6 +70,39 @@ impl TypeName {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeDocs {
+    pub named: BTreeMap<String, TypeDoc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeDoc {
+    pub docs: Vec<String>,
+    pub fields: BTreeMap<u32, FieldDoc>,
+}
+
+impl TypeDoc {
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty() && self.fields.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldDoc {
+    pub docs: Vec<String>,
+    pub ty: Option<Box<TypeDoc>>,
+}
+
+impl FieldDoc {
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+            && match self.ty.as_deref() {
+                None => true,
+                Some(doc) => doc.is_empty(),
+            }
+    }
+}
+
 /// Used for `candid_derive::export_service` to generate `TypeEnv` from `Type`.
 ///
 /// It performs a global rewriting of `Type` to resolve:
@@ -83,11 +117,13 @@ impl TypeName {
 #[derive(Default)]
 pub struct TypeContainer {
     pub env: crate::TypeEnv,
+    pub docs: TypeDocs,
 }
 impl TypeContainer {
     pub fn new() -> Self {
         TypeContainer {
             env: crate::TypeEnv::new(),
+            docs: TypeDocs::default(),
         }
     }
     pub fn add<T: CandidType>(&mut self) -> Type {
@@ -113,8 +149,10 @@ impl TypeContainer {
                 }
                 let id = ID.with(|n| n.borrow().get(t).cloned());
                 if let Some(id) = id {
-                    self.env.0.insert(id.to_string(), res);
-                    TypeInner::Var(id.to_string())
+                    let name = id.to_string();
+                    self.env.0.insert(name.clone(), res);
+                    self.remember_named_doc(&id, &name);
+                    TypeInner::Var(name)
                 } else {
                     // if the type is part of an enum, the id won't be recorded.
                     // we want to inline the type in this case.
@@ -133,8 +171,10 @@ impl TypeContainer {
                 .into();
                 let id = ID.with(|n| n.borrow().get(t).cloned());
                 if let Some(id) = id {
-                    self.env.0.insert(id.to_string(), res);
-                    TypeInner::Var(id.to_string())
+                    let name = id.to_string();
+                    self.env.0.insert(name.clone(), res);
+                    self.remember_named_doc(&id, &name);
+                    TypeInner::Var(name)
                 } else {
                     return res;
                 }
@@ -143,6 +183,7 @@ impl TypeContainer {
                 let name = id.to_string();
                 let ty = ENV.with(|e| e.borrow().get(id).unwrap().clone());
                 self.env.0.insert(id.to_string(), ty);
+                self.remember_named_doc(id, &name);
                 TypeInner::Var(name)
             }
             TypeInner::Func(func) => TypeInner::Func(Function {
@@ -161,6 +202,14 @@ impl TypeContainer {
             t => t.clone(),
         }
         .into()
+    }
+
+    fn remember_named_doc(&mut self, id: &TypeId, name: &str) {
+        if let Some(doc) = find_type_doc(id) {
+            if !doc.is_empty() {
+                self.docs.named.entry(name.to_string()).or_insert(doc);
+            }
+        }
     }
 }
 
@@ -382,7 +431,7 @@ pub fn text_size(t: &Type, limit: i32) -> Result<i32, ()> {
     }
 }
 
-#[derive(Debug, Eq, Clone, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub enum Label {
     Id(u32),
     Named(String),
@@ -415,9 +464,23 @@ impl PartialEq for Label {
     }
 }
 
+impl Eq for Label {}
+
+impl PartialOrd for Label {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Label {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.get_id().cmp(&other.get_id())
+    }
+}
+
 impl std::hash::Hash for Label {
-    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {
-        self.get_id();
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(self.get_id());
     }
 }
 
@@ -498,6 +561,7 @@ pub struct Function {
     pub args: Vec<Type>,
     pub rets: Vec<Type>,
 }
+
 #[cfg(feature = "printer")]
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -627,6 +691,7 @@ pub fn unroll(t: &Type) -> Type {
 
 thread_local! {
     static ENV: RefCell<BTreeMap<TypeId, Type>> = const { RefCell::new(BTreeMap::new()) };
+    static DOC_ENV: RefCell<BTreeMap<TypeId, TypeDoc>> = const { RefCell::new(BTreeMap::new()) };
     // only used for TypeContainer
     static ID: RefCell<BTreeMap<Type, TypeId>> = const { RefCell::new(BTreeMap::new()) };
     static NAME: RefCell<TypeName> = RefCell::new(TypeName::default());
@@ -634,6 +699,10 @@ thread_local! {
 
 pub fn find_type(id: &TypeId) -> Option<Type> {
     ENV.with(|e| e.borrow().get(id).cloned())
+}
+
+pub fn find_type_doc(id: &TypeId) -> Option<TypeDoc> {
+    DOC_ENV.with(|e| e.borrow().get(id).cloned())
 }
 
 // only for debugging
@@ -647,6 +716,7 @@ pub(crate) fn env_add(id: TypeId, t: Type) {
 }
 pub fn env_clear() {
     ENV.with(|e| e.borrow_mut().clear());
+    DOC_ENV.with(|e| e.borrow_mut().clear());
 }
 
 pub(crate) fn env_id(id: TypeId, t: Type) {
@@ -665,6 +735,10 @@ pub(crate) fn env_id(id: TypeId, t: Type) {
             }
         }
     });
+}
+
+pub(crate) fn env_doc(id: TypeId, doc: TypeDoc) {
+    DOC_ENV.with(|e| e.borrow_mut().insert(id, doc));
 }
 
 pub fn get_type<T>(_v: &T) -> Type

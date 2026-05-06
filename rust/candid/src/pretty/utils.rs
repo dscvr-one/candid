@@ -7,7 +7,8 @@ fn is_empty(doc: &RcDoc) -> bool {
     use pretty::Doc::*;
     match &**doc {
         Nil => true,
-        FlatAlt(t1, t2) | Union(t1, t2) => is_empty(t1) && is_empty(t2),
+        FlatAlt(t1, t2) => is_empty(t2) || is_empty(t1),
+        Union(t1, t2) => is_empty(t1) && is_empty(t2),
         Group(t) | Nest(_, t) | Annotated((), t) => is_empty(t),
         _ => false,
     }
@@ -52,11 +53,15 @@ where
 /// Append the separator to each item in `docs`. If it is displayed in a single line, omit the last separator.
 pub fn concat<'a, D>(docs: D, sep: &'a str) -> RcDoc<'a>
 where
-    D: Iterator<Item = RcDoc<'a>> + Clone,
+    D: Iterator<Item = RcDoc<'a>>,
 {
-    RcDoc::intersperse(docs.clone().map(|d| d.append(sep)), RcDoc::line()).flat_alt(
-        RcDoc::intersperse(docs, RcDoc::text(sep).append(RcDoc::line())),
-    )
+    let mut docs = docs.peekable();
+    if docs.peek().is_none() {
+        return RcDoc::nil();
+    }
+    let singleline = RcDoc::intersperse(docs, RcDoc::text(sep).append(RcDoc::line()));
+    let multiline = singleline.clone().append(sep);
+    multiline.flat_alt(singleline)
 }
 
 pub fn lines<'a, D>(docs: D) -> RcDoc<'a>
@@ -66,21 +71,34 @@ where
     RcDoc::concat(docs.map(|doc| doc.append(RcDoc::hardline())))
 }
 
-pub fn kwd<U: std::fmt::Display + ?Sized>(str: &U) -> RcDoc {
+pub fn kwd<U: std::fmt::Display + ?Sized>(str: &U) -> RcDoc<'_> {
     RcDoc::as_string(str).append(RcDoc::space())
 }
 
-pub fn str(str: &str) -> RcDoc {
+pub fn str(str: &str) -> RcDoc<'_> {
     RcDoc::text(str)
 }
 
-pub fn ident(id: &str) -> RcDoc {
+pub fn ident(id: &str) -> RcDoc<'_> {
     kwd(id)
 }
 
-pub fn quote_ident(id: &str) -> RcDoc {
+pub fn quote_ident(id: &str) -> RcDoc<'_> {
     str("'")
         .append(format!("{}", id.escape_debug()))
         .append("'")
         .append(RcDoc::space())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn concat_empty() {
+        let t = concat(vec![].into_iter(), ",")
+            .pretty(LINE_WIDTH)
+            .to_string();
+        assert_eq!(t, "");
+    }
 }

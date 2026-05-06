@@ -1,0 +1,3 @@
+[build]
+#breaking build on MacOS, commenting out for a quick fix for now
+#rustflags = ["-C", "link-arg=-fuse-ld=mold"]
