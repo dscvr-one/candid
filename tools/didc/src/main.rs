@@ -121,7 +121,7 @@ impl TypeAnnotation {
     }
     fn get_types(&self, mode: Mode) -> candid_parser::Result<(TypeEnv, Vec<Type>)> {
         let (env, actor) = if let Some(ref file) = self.defs {
-            let (env, actor, _) = pretty_check_file(file)?;
+            let (env, actor, _, _) = pretty_check_file(file)?;
             (env, actor)
         } else {
             (TypeEnv::new(), None)
@@ -181,9 +181,9 @@ fn main() -> Result<()> {
             previous,
             strict,
         } => {
-            let (mut env, opt_t1, _) = pretty_check_file(&input)?;
+            let (mut env, opt_t1, _, _) = pretty_check_file(&input)?;
             if let Some(previous) = previous {
-                let (env2, opt_t2, _) = pretty_check_file(&previous)?;
+                let (env2, opt_t2, _, _) = pretty_check_file(&previous)?;
                 match (opt_t1, opt_t2) {
                     (Some(t1), Some(t2)) => {
                         let mut gamma = HashSet::new();
@@ -220,7 +220,7 @@ fn main() -> Result<()> {
         }
         Command::Subtype { defs, ty1, ty2 } => {
             let (env, _) = if let Some(file) = defs {
-                let (env, actor, _) = pretty_check_file(&file)?;
+                let (env, actor, _, _) = pretty_check_file(&file)?;
                 (env, actor)
             } else {
                 (TypeEnv::new(), None)
@@ -236,7 +236,7 @@ fn main() -> Result<()> {
             methods,
         } => {
             let configs = load_config(&config)?;
-            let (env, mut actor, prog) = pretty_check_file(&input)?;
+            let (env, mut actor, _paths, prog) = pretty_check_file(&input)?;
             if !methods.is_empty() {
                 actor = Some(candid_parser::bindings::analysis::project_methods(
                     &env, &actor, methods,

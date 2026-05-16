@@ -14,7 +14,7 @@ impl CandidSource<'_> {
     pub fn load(&self) -> Result<(TypeEnv, Option<Type>)> {
         Ok(match self {
             CandidSource::File(path) => {
-                let (env, actor, _) = pretty_check_file(path)?;
+                let (env, actor, _, _) = pretty_check_file(path)?;
                 (env, actor)
             }
             CandidSource::Text(str) => {

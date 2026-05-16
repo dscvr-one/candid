@@ -385,7 +385,7 @@ fn _merge_actor(
     }
 }
 
-fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     let base = if file.is_absolute() {
         file.parent().unwrap().to_path_buf()
     } else {
@@ -405,6 +405,7 @@ fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, I
     let mut visited = BTreeMap::new();
     let mut imports = Vec::new();
     load_imports(is_pretty, &base, &mut visited, &prog, &mut imports)?;
+    let paths = imports.iter().map(|x| x.0.to_owned()).collect::<Vec<_>>();
 
     let mut merged_prog: IDLMergedProg = IDLMergedProg::new(prog);
     for (path, name, prog) in imports {
@@ -435,16 +436,16 @@ fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, I
     // Ok((te, res, imports.into_iter().map(|x| x.1.to_owned()).collect()))
     check_decs(&mut env, &merged_prog.decs())?;
     let res = check_actor(&env, &merged_prog.resolve_actor()?)?;
-    Ok((te, res, merged_prog))
+    Ok((te, res, paths, merged_prog))
 }
 
 /// Type check did file including the imports.
-pub fn check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+pub fn check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, false)
 }
-pub fn pretty_check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+pub fn pretty_check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, true)
 }
-pub fn check_file_with_imports(file: &Path) -> Result<(TypeEnv, Option<Type>, IDLMergedProg)> {
+pub fn check_file_with_imports(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, false)
 }
