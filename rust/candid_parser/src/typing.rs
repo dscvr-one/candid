@@ -288,8 +288,8 @@ fn resolve_path(base: &Path, file_str: &str) -> PathBuf {
     if file.is_absolute() {
         file
     } else {
-        // std::fs::canonicalize(base.join(file)).expect(&format!("cannot canonicalize {file_str}"))
-        base.join(file_str)
+        std::fs::canonicalize(base.join(file)).expect(&format!("cannot canonicalize {file_str}"))
+        // base.join(file_str)
     }
 }
 
