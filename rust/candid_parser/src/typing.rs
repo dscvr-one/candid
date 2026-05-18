@@ -7,9 +7,9 @@ use crate::{
     Error, Result,
 };
 use candid::types::{Field, Function, Type, TypeEnv, TypeInner};
+use candid::utils::check_unique;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use candid::utils::check_unique;
 
 pub struct Env<'a> {
     pub te: &'a mut TypeEnv,
@@ -385,7 +385,10 @@ fn _merge_actor(
     }
 }
 
-fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
+fn check_file_(
+    file: &Path,
+    is_pretty: bool,
+) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     let base = if file.is_absolute() {
         file.parent().unwrap().to_path_buf()
     } else {
@@ -443,9 +446,13 @@ fn check_file_(file: &Path, is_pretty: bool) -> Result<(TypeEnv, Option<Type>, V
 pub fn check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, false)
 }
-pub fn pretty_check_file(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
+pub fn pretty_check_file(
+    file: &Path,
+) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, true)
 }
-pub fn check_file_with_imports(file: &Path) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
+pub fn check_file_with_imports(
+    file: &Path,
+) -> Result<(TypeEnv, Option<Type>, Vec<PathBuf>, IDLMergedProg)> {
     check_file_(file, false)
 }

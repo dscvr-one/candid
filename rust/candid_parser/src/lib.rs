@@ -128,7 +128,7 @@ pub mod token;
 pub mod typing;
 pub mod utils;
 pub use syntax::IDLProg;
-pub use typing::{check_file, check_prog, pretty_check_file, check_file_with_imports};
+pub use typing::{check_file, check_file_with_imports, check_prog, pretty_check_file};
 
 pub use candid;
 pub use candid::*;
